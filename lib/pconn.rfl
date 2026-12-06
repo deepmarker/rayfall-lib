@@ -1,0 +1,243 @@
+;; A single persistent outbound IPC connection for a Rayfall service (rayfall-lib: load "pconn.rfl").
+;;
+;; The application supplies callbacks for restoring protocol state after every
+;; connect and invalidating local state on disconnect.  This layer owns only
+;; transport persistence: it cannot infer whether missed data needs replay, a
+;; checkpoint, or a fresh snapshot.
+;;
+;; API:
+;;   (pconn_start name address timeout_ms retry_initial_ms retry_max_ms
+;;                idle_timeout_ms on_connect on_disconnect)
+;;   (pconn_stop)
+;;   (pconn_stats)
+;;   (pconn_touch)
+;;   (pconn_idle_ms)
+;;
+;; [idle_timeout_ms] arms a watchdog: a connection that goes that long
+;; without the application calling [pconn_touch] is dropped and reconnected.
+;; 0 disables it.  Only the application can set this bound, because only it
+;; knows what silence its feed is allowed to have.
+;;
+;; One loaded copy manages one outbound connection.  Its configuration,
+;; mutable status and callbacks live in the [pconn] dictionary namespace.  It
+;; installs `.ipc.on.close`; services that need other close handling must
+;; dispatch it from [pconn_on_close] rather than replace the hook.
+
+(set pconn.name "")
+(set pconn.address "")
+(set pconn.timeout_ms 1000)
+(set pconn.retry_initial_ms 1000)
+(set pconn.retry_max_ms 30000)
+(set pconn.retry_ms 1000)
+(set pconn.handle -1)
+(set pconn.timer -1)
+(set pconn.state 'stopped)
+(set pconn.attempts 0)
+(set pconn.connections 0)
+(set pconn.reconnects 0)
+(set pconn.failures 0)
+(set pconn.last_connected_ms -1)
+(set pconn.last_disconnected_ms -1)
+(set pconn.last_message_ms -1)
+(set pconn.idle_timeout_ms 0)
+(set pconn.watchdog -1)
+(set pconn.stalls 0)
+(set pconn.on_connect (fn [_h] null))
+(set pconn.on_disconnect (fn [_h] null))
+
+(set pconn_stats
+  (fn []
+    (dict ['name 'address 'state 'handle 'attempts 'connections
+           'reconnects 'failures 'stalls 'retry_ms 'last_connected_ms
+           'last_disconnected_ms 'last_message_ms 'idle_ms 'idle_timeout_ms]
+          (list pconn.name pconn.address pconn.state pconn.handle
+                pconn.attempts pconn.connections pconn.reconnects
+                pconn.failures pconn.stalls pconn.retry_ms
+                pconn.last_connected_ms pconn.last_disconnected_ms
+                pconn.last_message_ms (pconn_idle_ms)
+                pconn.idle_timeout_ms))))
+
+(set pconn_touch (fn [] (set pconn.last_message_ms (.time.mono))))
+
+;; Milliseconds since the application last acknowledged a message, or -1
+;; before the first connection has delivered one.
+(set pconn_idle_ms
+  (fn []
+    (if (< pconn.last_message_ms 0)
+        -1
+        (- (.time.mono) pconn.last_message_ms))))
+
+(set pconn_next_retry
+  (fn []
+    (set pconn.retry_ms
+      (if (> (* pconn.retry_ms 2) pconn.retry_max_ms)
+          pconn.retry_max_ms
+          (* pconn.retry_ms 2)))))
+
+(set pconn_schedule (fn [] null))
+(set pconn_connect (fn [] null))
+
+(set pconn_schedule
+  (fn []
+    (if (or (== pconn.state 'stopped) (>= pconn.timer 0))
+        null
+        (do
+          (set pconn.state 'waiting)
+          (println pconn.name ": retrying " pconn.address " in "
+                   pconn.retry_ms " ms")
+          (set pconn.timer
+            (.time.timer.set pconn.retry_ms 1
+              (fn [_t]
+                (do (set pconn.timer -1)
+                    (pconn_connect)))))))))
+
+(set pconn_connect_failed
+  (fn [e]
+    (do
+      ;; [.ipc.open] may have succeeded before the application's restore
+      ;; callback failed. Close that half-initialized link; its synchronous
+      ;; close hook performs the ordinary invalidation and schedules once.
+      (if (>= pconn.handle 0)
+          (.ipc.close pconn.handle)
+          null)
+      (set pconn.handle -1)
+      (set pconn.state 'down)
+      (set pconn.failures (+ pconn.failures 1))
+      (println pconn.name ": connect/restore failed: " e)
+      (pconn_schedule)
+      (pconn_next_retry)
+      false)))
+
+(set pconn_connect
+  (fn []
+    (if (or (== pconn.state 'stopped) (== pconn.state 'up)
+            (== pconn.state 'connecting))
+        null
+        (do
+          (set pconn.state 'connecting)
+          (set pconn.attempts (+ pconn.attempts 1))
+          (try
+            (do
+              (set h (.ipc.open pconn.address pconn.timeout_ms))
+              (set pconn.handle h)
+              (pconn.on_connect h)
+              (set pconn.state 'up)
+              (set pconn.last_connected_ms (.time.mono))
+              ;; Start the idle clock only once the application's restore has
+              ;; returned: a long snapshot handoff is not a stalled feed.
+              (pconn_touch)
+              (set pconn.connections (+ pconn.connections 1))
+              (if (> pconn.connections 1)
+                  (set pconn.reconnects (+ pconn.reconnects 1))
+                  null)
+              (set pconn.retry_ms pconn.retry_initial_ms)
+              (println pconn.name ": connected to " pconn.address
+                       " (handle " h ")")
+              true)
+            pconn_connect_failed)))))
+
+(set pconn_on_close_nocheck
+  (fn [h]
+    (do
+      (set pconn.handle -1)
+      (if (== pconn.state 'stopped)
+        null
+        (do
+          (set pconn.state 'down)
+          (set pconn.last_disconnected_ms (.time.mono))
+          (println pconn.name ": connection closed (handle " h ")")
+          (try (pconn.on_disconnect h)
+            (fn [e]
+              (do (set pconn.failures (+ pconn.failures 1))
+                (println pconn.name
+                  ": disconnect callback failed: " e)
+                null)))
+          (pconn_schedule))))))
+
+;; A peer that stops sending without closing the socket leaves nothing for
+;; the transport to see: no FIN, no RST, and so no [.ipc.on.close].  Only the
+;; application can tell that silence this long is not a quiet feed, so the
+;; watchdog turns it into the ordinary close the rest of this layer already
+;; knows how to handle -- invalidate, back off, reconnect, restore.
+;;
+;; This defends a connection the peer pushes to.  A caller blocked inside a
+;; synchronous [.ipc.send] starves its own timers and no Rayfall watchdog can
+;; fire there; callers must set an [.ipc.send] deadline (RayforceDB/rayforce#589).
+;;
+;; [.time.mono] is CLOCK_MONOTONIC and does not advance while the host is
+;; suspended, so a resume does not retroactively trip this.  The idle clock
+;; resumes counting on wake and trips only if the feed really is dead.
+(set pconn_stalled
+  (fn []
+    (do
+      (set pconn.stalls (+ pconn.stalls 1))
+      (println pconn.name ": no message for " (pconn_idle_ms)
+               " ms (limit " pconn.idle_timeout_ms "); dropping handle "
+               pconn.handle)
+      (set h pconn.handle)
+      (try (.ipc.close h)
+        (fn [e] (do (println pconn.name ": close of stalled handle failed: " e)
+                    null)))
+      ;; A close hook that did not run would leave this layer in 'up holding
+      ;; a dead handle, stalling again every tick on a handle already gone.
+      ;; [pconn_on_close_nocheck] clears the handle, so it still being set
+      ;; is how we know the hook has not run.
+      (if (== pconn.handle h) (pconn_on_close_nocheck h) null))))
+
+(set pconn_check_idle
+  (fn [_t]
+    (if (or (!= pconn.state 'up) (<= pconn.idle_timeout_ms 0))
+        null
+        (if (< (pconn_idle_ms) pconn.idle_timeout_ms)
+            null
+            (pconn_stalled)))))
+
+;; Poll at a quarter of the bound so a stall is caught within 1.25x of it,
+;; but never hot-loop a short bound.
+(set pconn_arm_watchdog
+  (fn []
+    (if (or (<= pconn.idle_timeout_ms 0) (>= pconn.watchdog 0))
+        null
+        (set pconn.watchdog
+          (.time.timer.set (max 100 (div pconn.idle_timeout_ms 4)) 0
+                           pconn_check_idle)))))
+
+(set pconn_on_close
+  (fn [h]
+    (if (!= h pconn.handle)
+      null
+      (pconn_on_close_nocheck h))))
+
+(set .ipc.on.close (fn [h] (pconn_on_close h)))
+
+(set pconn_start
+  (fn [name address timeout_ms retry_initial_ms retry_max_ms idle_timeout_ms
+       on_connect on_disconnect]
+    (do
+      (set pconn.name name)
+      (set pconn.address address)
+      (set pconn.timeout_ms timeout_ms)
+      (set pconn.retry_initial_ms retry_initial_ms)
+      (set pconn.retry_max_ms retry_max_ms)
+      (set pconn.retry_ms retry_initial_ms)
+      (set pconn.idle_timeout_ms idle_timeout_ms)
+      (set pconn.on_connect on_connect)
+      (set pconn.on_disconnect on_disconnect)
+      (set pconn.state 'down)
+      (pconn_arm_watchdog)
+      (pconn_connect))))
+
+(set pconn_stop
+  (fn []
+    (do
+      (set pconn.state 'stopped)
+      (if (>= pconn.watchdog 0)
+          (do (.time.timer.del pconn.watchdog) (set pconn.watchdog -1))
+          null)
+      (if (>= pconn.timer 0)
+          (do (.time.timer.del pconn.timer) (set pconn.timer -1))
+          null)
+      (if (>= pconn.handle 0)
+          (do (set h pconn.handle) (.ipc.close h) (set pconn.handle -1))
+          null)
+      null)))

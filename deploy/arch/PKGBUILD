@@ -1,0 +1,59 @@
+# Arch package for rayfall-lib: Rayfall libraries, installed where RAYFORCE_HOME should point.
+#
+# It builds from the checkout that contains this file (no sources are fetched), and only from a committed one:
+# the version names the commit.
+#
+#   cd deploy/arch && makepkg -f && sudo pacman -U rayfall-lib-*.pkg.tar.zst
+#
+# Installed: /usr/lib/rayfall/*.rfl. A service that uses them sets RAYFORCE_HOME=/usr/lib/rayfall and starts in its
+# own directory: Rayforce looks for a relative `load` in the working directory first, then in the home.
+
+pkgname=rayfall-lib
+pkgver=0.r0.g0000000
+pkgrel=1
+pkgdesc='Rayfall libraries: persistent IPC connection, data-only configuration'
+arch=('any')
+url='https://github.com/deepmarker/rayfall-lib'
+license=('ISC')
+depends=('rayforce')
+checkdepends=('python')
+
+_repo_root() {
+  git -C "$startdir" rev-parse --show-toplevel
+}
+
+pkgver() {
+  local root
+  root=$(_repo_root)
+  printf '0.r%s.g%s' \
+    "$(git -C "$root" rev-list --count HEAD)" \
+    "$(git -C "$root" rev-parse --short HEAD)"
+}
+
+# makepkg itself rewrites pkgver in this file, which does not count.
+prepare() {
+  local root dirty
+  root=$(_repo_root)
+  dirty=$(git -C "$root" status --porcelain -- . ':!deploy/arch/PKGBUILD')
+  dirty+=$(git -C "$root" diff HEAD -I'^pkgver=' -I'^pkgrel=' -- deploy/arch/PKGBUILD)
+  if [[ -n $dirty ]]; then
+    printf 'PKGBUILD: uncommitted changes in %s:\n%s\n' "$root" "$dirty" >&2
+    return 1
+  fi
+}
+
+check() {
+  cd "$(_repo_root)"
+  PYTHONDONTWRITEBYTECODE=1 python3 test/run_tests.py
+}
+
+package() {
+  local root f
+  root=$(_repo_root)
+  cd "$root"
+  for f in lib/*.rfl; do
+    install -Dm644 "$f" "$pkgdir/usr/lib/rayfall/$(basename "$f")"
+  done
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

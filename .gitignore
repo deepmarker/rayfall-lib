@@ -1,0 +1,4 @@
+__pycache__/
+deploy/arch/pkg/
+deploy/arch/src/
+deploy/arch/*.pkg.tar.*

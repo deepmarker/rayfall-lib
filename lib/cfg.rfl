@@ -1,0 +1,55 @@
+;; Data-only configuration for a Rayfall service: one dictionary, in a file named by an environment variable.
+;; No Rayfall code is evaluated (the file is read with read-value), and every mistake names what it is about.
+;;
+;;   (load "cfg.rfl")
+;;   (set config (cfg_load "MYAPP_CONFIG"))                         ; {} when the variable is empty or unset
+;;   (cfg_check_keys config ['bars 'front] "MYAPP_CONFIG")          ; no other top-level key
+;;   (set front (cfg_section config 'front ['bars_port 'ih_host]))  ; {} when absent; no other key
+;;   (set port (cfg_value front 'bars_port 5016))                   ; the value, or the default
+;;
+;; The schema (which sections, which keys, which types) is the application's; this file knows none of it.
+
+;; The dictionary the file named by the variable `env_name` holds. A variable that is empty or unset is an
+;; empty dictionary; a file that cannot be read, parsed or is not a dictionary is an error naming the variable
+;; and the path.
+(set cfg_load
+  (fn [env_name]
+    (do (let path (.os.getenv env_name))
+        (if (== path "")
+            (read-value "{}")
+            (do (let value (try (read-value (read path))
+                                (fn [e] (raise (format "% %: %" env_name path e)))))
+                (if (!= (type value) 'DICT)
+                    (raise (format "% %: must be a dictionary" env_name path)) null)
+                value)))))
+
+;; `value` itself, if it is a dictionary of symbol keys with no duplicate; `label` says what it is in an error.
+(set cfg_dict
+  (fn [value label]
+    (do (if (!= (type value) 'DICT) (raise (format "% must be a dictionary" label)) null)
+        (let names (key value))
+        (if (!= (count names) (count (distinct names)))
+            (raise (format "% has duplicate keys" label)) null)
+        (if (and (> (count names) 0) (!= (type names) 'SYM))
+            (raise (format "% keys must be symbols" label)) null)
+        value)))
+
+;; `value`, if it is such a dictionary whose keys are all among `allowed`.
+(set cfg_check_keys
+  (fn [value allowed label]
+    (do (cfg_dict value label)
+        (if (> (count (except (key value) allowed)) 0)
+            (raise (format "% has unknown keys" label)) null)
+        value)))
+
+;; The section `name` of `config`, checked against the keys `allowed`; an empty dictionary when there is none.
+(set cfg_section
+  (fn [config name allowed]
+    (if (in name (key config))
+        (cfg_check_keys (at config name) allowed name)
+        (read-value "{}"))))
+
+;; The value of `name` in `section`, or `default` when the section does not have it.
+(set cfg_value
+  (fn [section name default]
+    (if (in name (key section)) (at section name) default)))
